@@ -22,7 +22,7 @@ if not BOT_TOKEN:
 if ADMIN_ID <= 0:
     raise RuntimeError("Set ADMIN_TELEGRAM_ID to your numeric Telegram user ID")
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+if DATABASE_URL.startswith("postgres://"):\n    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)\nelif DATABASE_URL.startswith("postgresql://") and "+psycopg" not in DATABASE_URL:\n    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)\n\nengine = create_engine(DATABASE_URL, pool_pre_ping=True)
 Session = sessionmaker(engine, expire_on_commit=False)
 
 class Base(DeclarativeBase):
