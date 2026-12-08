@@ -9,7 +9,7 @@ from typing import Optional
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, Update
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, Update, BotCommand
 from fastapi import FastAPI, Request, HTTPException
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -688,6 +688,12 @@ async def configure_webhook():
     base_url = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
     if not base_url:
         raise RuntimeError("RENDER_EXTERNAL_URL is missing")
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Запустить бота и открыть клавиатуру"),
+        BotCommand(command="menu", description="Показать главное меню"),
+        BotCommand(command="new", description="Создать карточку клиента"),
+        BotCommand(command="folder", description="Создать папку"),
+    ])
     await bot.set_webhook(url=f"{base_url}/telegram/{WEBHOOK_SECRET}", secret_token=WEBHOOK_SECRET)
 
 @api.on_event("shutdown")
