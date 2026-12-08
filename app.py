@@ -444,6 +444,8 @@ async def keyboard_text_input(m: Message):
         set_pending_action(m.from_user.id, None)
         await m.answer(f"Папка «{name[:100]}» создана.", reply_markup=main_menu())
         return
+    # Обычный текст вне режима создания сохраняем в активную карточку.
+    await receive_payload(m, m.text or "")
 
 
 @dp.message(F.photo)
