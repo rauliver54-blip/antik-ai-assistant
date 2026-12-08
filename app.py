@@ -360,20 +360,34 @@ async def keyboard_current_card(m: Message):
         await m.answer("Активная карточка не выбрана. Откройте чат в разделе «Мои чаты».")
 
 
+def build_chats_view(uid: int):
+    with Session() as db:
+        rows = db.scalars(
+            select(Contact).where(
+                Contact.owner_id == uid, Contact.status == "active"
+            ).order_by(Contact.id.desc()).limit(30)
+        ).all()
+        active_id = (db.get(UserState, uid).active_contact_id
+                     if db.get(UserState, uid) else None)
+        if not rows:
+            return "Активных карточек пока нет. Нажмите «Новая карточка».", None
+        buttons = []
+        for contact in rows:
+            label = f"#{contact.id} · {contact.display_name}"
+            if contact.id == active_id:
+                label = "✓ " + label
+            buttons.append([InlineKeyboardButton(
+                text=label[:60], callback_data=f"open:{contact.id}"
+            )])
+    return "Все чаты — выберите нужную карточку кнопкой ниже:", InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
 @dp.message(F.text == "Мои чаты")
 async def keyboard_chats(m: Message):
     if not allowed(m.from_user.id):
         return
-    with Session() as db:
-        rows = db.scalars(select(Contact).where(Contact.owner_id == m.from_user.id, Contact.status == "active").order_by(Contact.id.desc()).limit(30)).all()
-    if not rows:
-        await m.answer("Карточек пока нет. Нажмите «Новая карточка».")
-        return
-    for x in rows:
-        with Session() as db:
-            count = db.scalar(select(func.count(ChatMessage.id)).where(ChatMessage.contact_id == x.id)) or 0
-            folder = db.get(Folder, x.folder_id) if x.folder_id else None
-        await m.answer(f"#{x.id} · {x.display_name}\nПапка: {folder.name if folder else 'Без папки'} · Сообщений: {count}", reply_markup=card_keyboard(x.id))
+    text, markup = build_chats_view(m.from_user.id)
+    await m.answer(text, reply_markup=markup or main_menu())
 
 
 @dp.message(F.text == "Папки")
@@ -502,17 +516,11 @@ async def chats(c: CallbackQuery):
     await c.answer()
     if not allowed(c.from_user.id):
         return
-    with Session() as db:
-        rows = db.scalars(select(Contact).where(Contact.owner_id == c.from_user.id, Contact.status == "active").order_by(Contact.id.desc()).limit(30)).all()
-    if not rows:
-        await c.message.answer("Карточек пока нет. Нажмите «Новая карточка» внизу.", reply_markup=main_menu())
-        return
-    for x in rows:
-        with Session() as db:
-            count = db.scalar(select(func.count(ChatMessage.id)).where(ChatMessage.contact_id == x.id)) or 0
-            folder = db.get(Folder, x.folder_id) if x.folder_id else None
-        await c.message.answer(f"#{x.id} · {x.display_name}\nПапка: {folder.name if folder else 'Без папки'} · Сообщений: {count}", reply_markup=card_keyboard(x.id))
-    await c.message.answer("Создать карточку можно кнопкой «Новая карточка» внизу.", reply_markup=main_menu())
+    text, markup = build_chats_view(c.from_user.id)
+    if markup:
+        await c.message.edit_text(text, reply_markup=markup)
+    else:
+        await c.message.answer(text, reply_markup=main_menu())
 
 @dp.callback_query(F.data == "folders")
 async def folders(c: CallbackQuery):
