@@ -12,7 +12,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, Update, BotCommand
 from fastapi import FastAPI, Request, HTTPException
 from dotenv import load_dotenv
-from urllib.request import Request, urlopen
+from urllib.request import Request as URLRequest, urlopen
 from urllib.error import HTTPError, URLError
 from sqlalchemy import create_engine, String, Text, DateTime, ForeignKey, Integer, BigInteger, select, func, text as sql_text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
@@ -192,7 +192,7 @@ def gemini_generate(parts: list[dict], system_instruction: str = "") -> str:
     payload = {"contents": [{"role": "user", "parts": parts}]}
     if system_instruction:
         payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
-    request = Request(
+    request = URLRequest(
         url,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
