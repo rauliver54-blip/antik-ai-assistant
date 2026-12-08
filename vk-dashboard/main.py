@@ -45,7 +45,7 @@ async def status():
 
 @app.get("/api/search-groups")
 async def search_groups(q: str = Query(min_length=2, max_length=80), count: int = 20):
-    result = await vk_call("groups.search", {"q": q, "count": max(1, min(count, 50)), "type": "group,page,event"})
+    result = await vk_call("groups.search", {"q": q, "count": max(1, min(count, 50)), "type": "group"})
     return {"items": [{
         "id": x.get("id"), "name": clean(x.get("name", ""), 120),
         "screen_name": clean(x.get("screen_name", ""), 100),
