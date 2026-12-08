@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: antik-vk-monitor
+    runtime: python
+    plan: free
+    region: frankfurt
+    rootDir: vk-dashboard
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: VK_ACCESS_TOKEN
+        sync: false
