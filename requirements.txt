@@ -1,6 +1,6 @@
 aiogram==3.22.0
 SQLAlchemy==2.0.41
-psycopg[binary]==3.2.9
+psycopg[binary]==3.3.10
 openai==1.82.0
 python-dotenv==1.1.0
 fastapi==0.115.12
