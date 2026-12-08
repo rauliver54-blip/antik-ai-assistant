@@ -575,6 +575,8 @@ async def analyze_card(c: CallbackQuery):
     try:
         result = await asyncio.to_thread(analyze_text, source)
         await send_long(c.message, result)
+    except AuthenticationError:
+        await c.message.answer("OpenAI отклонил API-ключ (AuthenticationError). Замените OPENAI_API_KEY в Render на действующий секретный API-ключ с доступом к API. Не отправляйте ключ в Telegram или этот чат.")
     except Exception as e:
         await c.message.answer(f"Ошибка анализа: {type(e).__name__}")
 
