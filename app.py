@@ -354,7 +354,7 @@ async def keyboard_chats(m: Message):
         with Session() as db:
             count = db.scalar(select(func.count(ChatMessage.id)).where(ChatMessage.contact_id == x.id)) or 0
             folder = db.get(Folder, x.folder_id) if x.folder_id else None
-        await m.answer(f"#{x.id} · {x.display_name}\\nПапка: {folder.name if folder else 'Без папки'} · Сообщений: {count}", reply_markup=card_keyboard(x.id))
+        await m.answer(f"#{x.id} · {x.display_name}\nПапка: {folder.name if folder else 'Без папки'} · Сообщений: {count}", reply_markup=card_keyboard(x.id))
 
 
 @dp.message(F.text == "Папки")
@@ -386,7 +386,7 @@ async def keyboard_stats(m: Message):
         done = db.scalar(select(func.count(Meeting.id)).where(Meeting.owner_id == m.from_user.id, Meeting.status == "completed")) or 0
     total = accepted + declined
     rate = round(accepted * 100 / total, 1) if total else 0
-    await m.answer(f"Статистика\\nКлиентов: {contacts_count}\\nСообщений: {messages_count}\\nСогласились: {accepted}\\nОтказались: {declined}\\nКонверсия: {rate}%\\nЗапланировано: {planned}\\nСостоялось: {done}")
+    await m.answer(f"Статистика\nКлиентов: {contacts_count}\nСообщений: {messages_count}\nСогласились: {accepted}\nОтказались: {declined}\nКонверсия: {rate}%\nЗапланировано: {planned}\nСостоялось: {done}")
 
 
 @dp.message(F.text == "Встречи")
@@ -401,7 +401,7 @@ async def keyboard_meetings(m: Message):
     for x in rows:
         with Session() as db:
             contact = db.get(Contact, x.contact_id) if x.contact_id else None
-        await m.answer(f"Встреча #{x.id} · {contact.display_name if contact else 'Клиент'}\\nСтатус: {x.status}",
+        await m.answer(f"Встреча #{x.id} · {contact.display_name if contact else 'Клиент'}\nСтатус: {x.status}",
             reply_markup=kb([[("Состоялась", f"meeting_done:{x.id}"), ("Отменена", f"meeting_cancel:{x.id}"), ("Не пришёл", f"meeting_missed:{x.id}")]]))
 
 
