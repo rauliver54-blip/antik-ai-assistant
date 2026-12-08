@@ -5,7 +5,10 @@ from typing import Optional
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, Update
+from fastapi import FastAPI, Request, HTTPException
+import hashlib
+import hmac
 from dotenv import load_dotenv
 from openai import OpenAI
 from sqlalchemy import create_engine, String, Text, DateTime, ForeignKey, Integer, select
@@ -60,6 +63,8 @@ class Meeting(Base):
 Base.metadata.create_all(engine)
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
+api = FastAPI(title='Antik AI Assistant')
+WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()
 
 def allowed(uid: int) -> bool:
     return uid == ADMIN_ID
@@ -244,8 +249,26 @@ async def help_cb(c: CallbackQuery):
         await c.message.answer("/menu — меню\n/new Имя — карточка\n/analyze — анализ сохранённого\n/analyze_text текст — анализ фрагмента\n/meeting описание — встреча\n/clear — удалить локальные данные")
     await c.answer()
 
-async def main():
-    await dp.start_polling(bot)
+@api.get('/health')
+async def health():
+    return {'status': 'ok', 'service': 'antik-ai-assistant'}
 
-if __name__ == "__main__":
-    asyncio.run(main())
+@api.on_event('startup')
+async def configure_webhook():
+    base_url = os.getenv('RENDER_EXTERNAL_URL', '').rstrip('/')
+    if not base_url:
+        raise RuntimeError('RENDER_EXTERNAL_URL is missing')
+    await bot.set_webhook(url=f'{base_url}/telegram/{WEBHOOK_SECRET}', secret_token=WEBHOOK_SECRET)
+
+@api.on_event('shutdown')
+async def shutdown_bot():
+    await bot.session.close()
+
+@api.post('/telegram/{secret}')
+async def telegram_webhook(secret: str, request: Request):
+    if not hmac.compare_digest(secret, WEBHOOK_SECRET):
+        raise HTTPException(status_code=403, detail='Forbidden')
+    payload = await request.json()
+    update = Update.model_validate(payload, context={'bot': bot})
+    await dp.feed_update(bot, update)
+    return {'ok': True}
