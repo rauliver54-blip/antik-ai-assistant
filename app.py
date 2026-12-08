@@ -11,7 +11,7 @@ import hashlib
 import hmac
 from dotenv import load_dotenv
 from openai import OpenAI
-from sqlalchemy import create_engine, String, Text, DateTime, ForeignKey, Integer, select
+from sqlalchemy import create_engine, String, Text, DateTime, ForeignKey, Integer, BigInteger, select, text as sql_text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 load_dotenv()
@@ -39,7 +39,7 @@ class Base(DeclarativeBase):
 class Contact(Base):
     __tablename__ = "contacts"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    owner_id: Mapped[int] = mapped_column(Integer, index=True)
+    owner_id: Mapped[int] = mapped_column(BigInteger, index=True)
     display_name: Mapped[str] = mapped_column(String(160), default="Новый диалог")
     notes: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -66,6 +66,13 @@ class Meeting(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 Base.metadata.create_all(engine)
+# Telegram user IDs exceed PostgreSQL's 32-bit INTEGER range.
+if engine.dialect.name == "postgresql":
+    with engine.begin() as conn:
+        for table in ("contacts", "messages", "meetings"):
+            conn.execute(sql_text(
+                f"ALTER TABLE {table} ALTER COLUMN owner_id TYPE BIGINT USING owner_id::BIGINT"
+            ))
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 api = FastAPI(title='Antik AI Assistant')
