@@ -17,7 +17,7 @@ class ScanRequest(BaseModel):
     keywords: list[str] = []
 
 def clean(value, limit=500):
-    return re.sub(r"\\s+", " ", value or "").strip()[:limit]
+    return re.sub(r"\s+", " ", value or "").strip()[:limit]
 
 async def vk_call(method, params):
     if not VK_TOKEN:
