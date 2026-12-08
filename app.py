@@ -12,14 +12,15 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, Update, BotCommand
 from fastapi import FastAPI, Request, HTTPException
 from dotenv import load_dotenv
-from openai import OpenAI, AuthenticationError
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 from sqlalchemy import create_engine, String, Text, DateTime, ForeignKey, Integer, BigInteger, select, func, text as sql_text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./antik_assistant.db")
 ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or 0)
 if not BOT_TOKEN or ADMIN_ID <= 0:
@@ -181,46 +182,79 @@ def get_contact_history(uid: int, cid: int, limit=50) -> str:
         ).order_by(ChatMessage.created_at.desc()).limit(limit)).all()
     return "\n".join(x.body for x in reversed(rows))
 
-def analyze_text(text: str) -> str:
-    if not OPENAI_API_KEY:
-        return "ИИ не настроен: добавьте OPENAI_API_KEY в Render."
-    client = OpenAI(api_key=OPENAI_API_KEY)
-    response = client.responses.create(
-        model=MODEL,
-        instructions=("Ты — персональный аналитик переписки и редактор ответов. Отвечай по-русски, конкретно и без воды. "
-                      "Учитывай всю переданную историю, а не только последнее сообщение. Не выдумывай факты, "
-                      "не выдавай догадки за достоверные выводы и не приписывай собеседнику чувства. "
-                      "Не предлагай давление, манипуляции, обман или навязчивость. Никогда не отправляй сообщения "
-                      "от имени пользователя. Формулируй готовые ответы естественно, как реальное сообщение в чате."),
-        input=("Разбери переписку и выдай результат строго в понятной структуре:\\n"
-               "1. КОНТЕКСТ — кратко, что происходит и на каком этапе диалог.\\n"
-               "2. ПОСЛЕДНЕЕ СООБЩЕНИЕ — что собеседник буквально сообщает или спрашивает.\\n"
-               "3. СИГНАЛЫ И ИНТЕРЕС — какие выводы подтверждаются перепиской; отдельно помечай предположения и степень уверенности.\\n"
-               "4. ЧТО ДЕЛАТЬ ДАЛЬШЕ — конкретная тактика и почему она уместна сейчас.\\n"
-               "5. ЛУЧШИЙ ОТВЕТ — один готовый текст для отправки, без кавычек и пояснений внутри текста.\\n"
-               "6. АЛЬТЕРНАТИВЫ — ещё два готовых ответа с разной подачей, если это уместно.\\n"
-               "7. ЧТО МОЖЕТ БЫТЬ ДАЛЬШЕ — вероятные варианты реакции и краткие варианты ответов на них. Не выдавай прогноз за факт.\\n"
-               "8. ЧЕГО ИЗБЕГАТЬ — конкретные ошибки в текущей ситуации.\\n"
-               "9. ПРЕДЛОЖЕНИЕ ВСТРЕЧИ — укажи, есть ли явное предложение встретиться именно в антикинотеатре и согласился ли собеседник. "
-               "Простое упоминание заведения не считай приглашением или согласием.\\n\\n"
-               "Если контекста недостаточно, прямо укажи, чего не хватает, но всё равно предложи наиболее уместный ответ. "
-               "История переписки:\\n" + text)
-    )
-    return response.output_text or "Не удалось получить текстовый анализ."
+class GeminiAPIError(Exception):
+    pass
 
-def detect_invite(text: str) -> bool:
-    if not OPENAI_API_KEY:
-        return False
-    client = OpenAI(api_key=OPENAI_API_KEY)
-    response = client.responses.create(
-        model=MODEL,
-        instructions=("Определи, содержит ли переписка конкретное предложение встретиться/посетить антикинотеатр "
-                      "или явный ответ на такое предложение. Верни только JSON вида {\"invite\":true} или "
-                      "{\"invite\":false}. Не считай общие рассуждения о встречах приглашением."),
-        input=text[-10000:]
+def gemini_generate(parts: list[dict], system_instruction: str = "") -> str:
+    if not GEMINI_API_KEY:
+        raise GeminiAPIError("Не задан GEMINI_API_KEY в Render.")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    payload = {"contents": [{"role": "user", "parts": parts}]}
+    if system_instruction:
+        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+    request = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
     )
     try:
-        return json.loads(response.output_text).get("invite") is True
+        with urlopen(request, timeout=90) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        try:
+            detail = json.loads(exc.read().decode("utf-8")).get("error", {}).get("message", str(exc))
+        except Exception:
+            detail = str(exc)
+        raise GeminiAPIError(f"Gemini API HTTP {exc.code}: {detail}") from exc
+    except (URLError, TimeoutError) as exc:
+        raise GeminiAPIError(f"Не удалось подключиться к Gemini API: {exc}") from exc
+    try:
+        return "".join(
+            part.get("text", "")
+            for part in result["candidates"][0]["content"]["parts"]
+            if "text" in part
+        ).strip()
+    except (KeyError, IndexError, TypeError):
+        raise GeminiAPIError("Gemini API вернул пустой или неожиданный ответ.")
+
+def analyze_text(text: str) -> str:
+    instructions = (
+        "Ты — персональный аналитик переписки и редактор ответов. Отвечай по-русски, конкретно и без воды. "
+        "Учитывай всю переданную историю, а не только последнее сообщение. Не выдумывай факты, "
+        "не выдавай догадки за достоверные выводы и не приписывай собеседнику чувства. "
+        "Не предлагай давление, манипуляции, обман или навязчивость. Никогда не отправляй сообщения "
+        "от имени пользователя. Формулируй готовые ответы естественно, как реальное сообщение в чате."
+    )
+    prompt = (
+        "Разбери переписку и выдай результат строго в понятной структуре:\\n"
+        "1. КОНТЕКСТ — кратко, что происходит и на каком этапе диалог.\\n"
+        "2. ПОСЛЕДНЕЕ СООБЩЕНИЕ — что собеседник буквально сообщает или спрашивает.\\n"
+        "3. СИГНАЛЫ И ИНТЕРЕС — какие выводы подтверждаются перепиской; отдельно помечай предположения и степень уверенности.\\n"
+        "4. ЧТО ДЕЛАТЬ ДАЛЬШЕ — конкретная тактика и почему она уместна сейчас.\\n"
+        "5. ЛУЧШИЙ ОТВЕТ — один готовый текст для отправки, без кавычек и пояснений внутри текста.\\n"
+        "6. АЛЬТЕРНАТИВЫ — ещё два готовых ответа с разной подачей, если это уместно.\\n"
+        "7. ЧТО МОЖЕТ БЫТЬ ДАЛЬШЕ — вероятные варианты реакции и краткие варианты ответов на них. Не выдавай прогноз за факт.\\n"
+        "8. ЧЕГО ИЗБЕГАТЬ — конкретные ошибки в текущей ситуации.\\n"
+        "9. ПРЕДЛОЖЕНИЕ ВСТРЕЧИ — укажи, есть ли явное предложение встретиться именно в антикинотеатре и согласился ли собеседник. "
+        "Простое упоминание заведения не считай приглашением или согласием.\\n\\n"
+        "Если контекста недостаточно, прямо укажи, чего не хватает, но всё равно предложи наиболее уместный ответ. "
+        "История переписки:\\n" + text
+    )
+    return gemini_generate([{"text": prompt}], instructions)
+
+
+def detect_invite(text: str) -> bool:
+    prompt = (
+        "Определи, содержит ли переписка конкретное предложение встретиться/посетить антикинотеатр "
+        "или явный ответ на такое предложение. Верни только JSON вида "
+        '{"invite":true} или {"invite":false}. Не считай общие рассуждения о встречах приглашением.\\n\\n'
+        + text[-10000:]
+    )
+    answer = gemini_generate([{"text": prompt}])
+    try:
+        cleaned = answer.strip().removeprefix("```json").removesuffix("```").strip()
+        return json.loads(cleaned).get("invite") is True
     except Exception:
         return False
 
@@ -250,8 +284,8 @@ async def receive_payload(m: Message, body: str, file_id=None, media_type=None):
     try:
         result = await asyncio.to_thread(analyze_text, history)
         await send_long(m, result)
-    except AuthenticationError:
-        await m.answer("OpenAI отклонил API-ключ (AuthenticationError). Замените OPENAI_API_KEY в Render на действующий секретный API-ключ с доступом к API. Не отправляйте ключ в Telegram или этот чат. После замены перезапустите сервис.")
+    except GeminiAPIError:
+        await m.answer("Gemini API вернул ошибку. Проверьте GEMINI_API_KEY и ограничения бесплатного тарифа в Google AI Studio. Подробности: GeminiAPIError.")
         return
     except Exception as e:
         await m.answer(f"Не удалось выполнить анализ: {type(e).__name__}. Сообщение сохранено в карточке; после исправления API можно запустить «Анализ ИИ».")
@@ -271,21 +305,19 @@ async def receive_payload(m: Message, body: str, file_id=None, media_type=None):
                                                  ("Клиент не согласился", f"invite_no:{cid}")]]))
 
 async def image_to_text(m: Message) -> str:
-    if not OPENAI_API_KEY:
-        return "[Скриншот сохранён; для распознавания текста требуется OPENAI_API_KEY]"
     photo = m.photo[-1]
     file = await bot.get_file(photo.file_id)
     data = await bot.download_file(file.file_path)
     encoded = base64.b64encode(data.read()).decode("ascii")
-    client = OpenAI(api_key=OPENAI_API_KEY)
-    response = client.responses.create(
-        model=MODEL,
-        input=[{"role":"user","content":[
-            {"type":"input_text","text":"Распознай текст переписки на изображении. Сохрани порядок сообщений и раздели реплики, если это возможно. Не додумывай нечитаемые слова; помечай их как [неразборчиво]. Верни только распознанный текст."},
-            {"type":"input_image","image_url":f"data:image/jpeg;base64,{encoded}"}
-        ]}]
+    prompt = (
+        "Распознай текст переписки на изображении. Сохрани порядок сообщений и раздели реплики, "
+        "если это возможно. Не додумывай нечитаемые слова; помечай их как [неразборчиво]. "
+        "Верни только распознанный текст."
     )
-    return response.output_text or "[Не удалось распознать текст на скриншоте]"
+    return gemini_generate([
+        {"text": prompt},
+        {"inlineData": {"mimeType": "image/jpeg", "data": encoded}}
+    ])
 
 @dp.message(CommandStart())
 async def start(m: Message):
@@ -491,8 +523,8 @@ async def photo_message(m: Message):
     await m.answer("Распознаю текст скриншота…")
     try:
         extracted = await image_to_text(m)
-    except AuthenticationError:
-        await m.answer("OpenAI отклонил API-ключ (AuthenticationError). Замените OPENAI_API_KEY в Render на действующий секретный API-ключ с доступом к API. Не отправляйте ключ в Telegram или этот чат.")
+    except GeminiAPIError:
+        await m.answer("Gemini API вернул ошибку. Проверьте GEMINI_API_KEY и ограничения бесплатного тарифа в Google AI Studio.")
         return
     except Exception as e:
         await m.answer(f"Не удалось обработать изображение: {type(e).__name__}. Проверьте API и попробуйте ещё раз.")
@@ -583,8 +615,8 @@ async def analyze_card(c: CallbackQuery):
     try:
         result = await asyncio.to_thread(analyze_text, source)
         await send_long(c.message, result)
-    except AuthenticationError:
-        await c.message.answer("OpenAI отклонил API-ключ (AuthenticationError). Замените OPENAI_API_KEY в Render на действующий секретный API-ключ с доступом к API. Не отправляйте ключ в Telegram или этот чат.")
+    except GeminiAPIError:
+        await c.message.answer("Gemini API вернул ошибку. Проверьте GEMINI_API_KEY и ограничения бесплатного тарифа в Google AI Studio.")
     except Exception as e:
         await c.message.answer(f"Ошибка анализа: {type(e).__name__}")
 
