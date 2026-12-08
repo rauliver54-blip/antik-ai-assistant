@@ -9,7 +9,7 @@ from typing import Optional
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, Update
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, Update
 from fastapi import FastAPI, Request, HTTPException
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -80,6 +80,7 @@ class UserState(Base):
     __tablename__ = "user_states"
     owner_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     active_contact_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    pending_action: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
 
 Base.metadata.create_all(engine)
 if engine.dialect.name == "postgresql":
@@ -91,6 +92,7 @@ if engine.dialect.name == "postgresql":
         conn.execute(sql_text("ALTER TABLE contacts ADD COLUMN IF NOT EXISTS meeting_offer_status VARCHAR(32) NOT NULL DEFAULT 'none'"))
         conn.execute(sql_text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS telegram_file_id VARCHAR(500) NULL"))
         conn.execute(sql_text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_type VARCHAR(32) NULL"))
+        conn.execute(sql_text("ALTER TABLE user_states ADD COLUMN IF NOT EXISTS pending_action VARCHAR(32) NULL"))
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
@@ -104,11 +106,14 @@ def kb(rows):
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
 
 def main_menu():
-    return kb([
-        [("Мои чаты", "chats"), ("Папки", "folders")],
-        [("Статистика", "stats"), ("Встречи", "meetings")],
-        [("Помощь", "help")]
-    ])
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="Мои чаты"), KeyboardButton(text="Папки")],
+            [KeyboardButton(text="Новая карточка"), KeyboardButton(text="Новая папка")],
+            [KeyboardButton(text="Статистика"), KeyboardButton(text="Встречи")],
+            [KeyboardButton(text="Текущая карточка"), KeyboardButton(text="Помощь")],
+        ], resize_keyboard=True, is_persistent=True, input_field_placeholder="Выберите действие"
+    )
 
 def get_active(uid: int) -> Optional[int]:
     with Session() as db:
@@ -124,6 +129,21 @@ def set_active(uid: int, cid: Optional[int]):
         else:
             state.active_contact_id = cid
         db.commit()
+
+def set_pending_action(uid: int, action: Optional[str]):
+    with Session() as db:
+        state = db.get(UserState, uid)
+        if state is None:
+            state = UserState(owner_id=uid, pending_action=action)
+            db.add(state)
+        else:
+            state.pending_action = action
+        db.commit()
+
+def get_pending_action(uid: int) -> Optional[str]:
+    with Session() as db:
+        state = db.get(UserState, uid)
+        return state.pending_action if state else None
 
 def ensure_default_folder(uid: int) -> int:
     with Session() as db:
@@ -209,7 +229,7 @@ async def receive_payload(m: Message, body: str, file_id=None, media_type=None):
     uid = m.from_user.id
     cid = get_active(uid)
     if not cid:
-        await m.answer("Сначала откройте карточку клиента в разделе «Мои чаты» или создайте её командой /new Имя.")
+        await m.answer("Сначала откройте карточку клиента в разделе «Мои чаты» или создайте её кнопкой «Новая карточка».")
         return
     if not save_to_contact(uid, cid, body, file_id, media_type):
         set_active(uid, None)
@@ -253,12 +273,12 @@ async def start(m: Message):
     if not allowed(m.from_user.id):
         await m.answer("Доступ закрыт.")
         return
-    await m.answer("Antik AI Assistant — карточки переписок и аналитика. Передавайте только данные, которые вправе обрабатывать. Бот не читает личные чаты автоматически и не отправляет ответы собеседникам.", reply_markup=main_menu())
+    await m.answer("Antik AI Assistant — карточки переписок и аналитика. Передавайте только данные, которые вправе обрабатывать. Бот не читает личные чаты автоматически и не отправляет ответы собеседникам.\n\nВсе основные действия доступны кнопками внизу.", reply_markup=main_menu())
 
 @dp.message(Command("menu"))
 async def menu_cmd(m: Message):
     if allowed(m.from_user.id):
-        await m.answer("Главное меню:", reply_markup=main_menu())
+        await m.answer("Главное меню. Используйте кнопки клавиатуры или команды через /.", reply_markup=main_menu())
 
 @dp.message(Command("new"))
 async def new_chat(m: Message):
@@ -267,7 +287,9 @@ async def new_chat(m: Message):
     name = (m.text or "").partition(" ")[2].strip() or "Новый клиент"
     cid = create_contact(m.from_user.id, name)
     set_active(m.from_user.id, cid)
-    await m.answer(f"Создана карточка «{name[:160]}». Теперь пересылайте сообщения или отправляйте скриншоты сюда. Карточка #{cid}.", reply_markup=card_keyboard(cid))
+    set_pending_action(m.from_user.id, None)
+    await m.answer(f"Создана карточка «{name[:160]}». Теперь пересылайте сообщения или отправляйте скриншоты сюда. Карточка #{cid}.", reply_markup=main_menu())
+    await m.answer("Управление карточкой:", reply_markup=card_keyboard(cid))
 
 @dp.message(Command("folder"))
 async def new_folder(m: Message):
@@ -275,7 +297,7 @@ async def new_folder(m: Message):
         return
     name = (m.text or "").partition(" ")[2].strip()
     if not name:
-        await m.answer("Формат: /folder Название")
+        await m.answer("Формат: /folder Название или используйте кнопку «Новая папка».")
         return
     with Session() as db:
         exists = db.scalar(select(Folder).where(Folder.owner_id == m.from_user.id, Folder.name == name[:100]))
@@ -284,13 +306,145 @@ async def new_folder(m: Message):
             return
         db.add(Folder(owner_id=m.from_user.id, name=name[:100]))
         db.commit()
-    await m.answer(f"Папка «{name[:100]}» создана.")
+    await m.answer(f"Папка «{name[:100]}» создана.", reply_markup=main_menu())
 
 @dp.message(Command("clear"))
 async def clear(m: Message):
     if not allowed(m.from_user.id):
         return
     await m.answer("Удаление всех карточек и переписок отключено через одну команду для защиты от случайной потери данных. Удаляйте карточки по одной через архив и отдельное подтверждение.")
+
+@dp.message(F.text == "Новая карточка")
+async def keyboard_new_card(m: Message):
+    if not allowed(m.from_user.id):
+        return
+    set_pending_action(m.from_user.id, "new_contact")
+    await m.answer("Введите имя или название клиента одним сообщением. Для отмены нажмите «Помощь».")
+
+
+@dp.message(F.text == "Новая папка")
+async def keyboard_new_folder(m: Message):
+    if not allowed(m.from_user.id):
+        return
+    set_pending_action(m.from_user.id, "new_folder")
+    await m.answer("Введите название новой папки.")
+
+
+@dp.message(F.text == "Текущая карточка")
+async def keyboard_current_card(m: Message):
+    if not allowed(m.from_user.id):
+        return
+    cid = get_active(m.from_user.id)
+    if cid:
+        await m.answer(f"Активная карточка #{cid}", reply_markup=card_keyboard(cid))
+    else:
+        await m.answer("Активная карточка не выбрана. Откройте чат в разделе «Мои чаты».")
+
+
+@dp.message(F.text == "Мои чаты")
+async def keyboard_chats(m: Message):
+    if not allowed(m.from_user.id):
+        return
+    with Session() as db:
+        rows = db.scalars(select(Contact).where(Contact.owner_id == m.from_user.id, Contact.status == "active").order_by(Contact.id.desc()).limit(30)).all()
+    if not rows:
+        await m.answer("Карточек пока нет. Нажмите «Новая карточка».")
+        return
+    for x in rows:
+        with Session() as db:
+            count = db.scalar(select(func.count(ChatMessage.id)).where(ChatMessage.contact_id == x.id)) or 0
+            folder = db.get(Folder, x.folder_id) if x.folder_id else None
+        await m.answer(f"#{x.id} · {x.display_name}\\nПапка: {folder.name if folder else 'Без папки'} · Сообщений: {count}", reply_markup=card_keyboard(x.id))
+
+
+@dp.message(F.text == "Папки")
+async def keyboard_folders(m: Message):
+    if not allowed(m.from_user.id):
+        return
+    with Session() as db:
+        rows = db.scalars(select(Folder).where(Folder.owner_id == m.from_user.id).order_by(Folder.id)).all()
+    if not rows:
+        ensure_default_folder(m.from_user.id)
+        with Session() as db:
+            rows = db.scalars(select(Folder).where(Folder.owner_id == m.from_user.id)).all()
+    for folder in rows:
+        with Session() as db:
+            count = db.scalar(select(func.count(Contact.id)).where(Contact.owner_id == m.from_user.id, Contact.folder_id == folder.id, Contact.status == "active")) or 0
+        await m.answer(f"Папка «{folder.name}» · {count} карточек", reply_markup=kb([[("Открыть папку", f"folder:{folder.id}")]]))
+
+
+@dp.message(F.text == "Статистика")
+async def keyboard_stats(m: Message):
+    if not allowed(m.from_user.id):
+        return
+    with Session() as db:
+        contacts_count = db.scalar(select(func.count(Contact.id)).where(Contact.owner_id == m.from_user.id)) or 0
+        messages_count = db.scalar(select(func.count(ChatMessage.id)).where(ChatMessage.owner_id == m.from_user.id)) or 0
+        accepted = db.scalar(select(func.count(Contact.id)).where(Contact.owner_id == m.from_user.id, Contact.meeting_offer_status == "accepted")) or 0
+        declined = db.scalar(select(func.count(Contact.id)).where(Contact.owner_id == m.from_user.id, Contact.meeting_offer_status == "declined")) or 0
+        planned = db.scalar(select(func.count(Meeting.id)).where(Meeting.owner_id == m.from_user.id, Meeting.status == "planned")) or 0
+        done = db.scalar(select(func.count(Meeting.id)).where(Meeting.owner_id == m.from_user.id, Meeting.status == "completed")) or 0
+    total = accepted + declined
+    rate = round(accepted * 100 / total, 1) if total else 0
+    await m.answer(f"Статистика\\nКлиентов: {contacts_count}\\nСообщений: {messages_count}\\nСогласились: {accepted}\\nОтказались: {declined}\\nКонверсия: {rate}%\\nЗапланировано: {planned}\\nСостоялось: {done}")
+
+
+@dp.message(F.text == "Встречи")
+async def keyboard_meetings(m: Message):
+    if not allowed(m.from_user.id):
+        return
+    with Session() as db:
+        rows = db.scalars(select(Meeting).where(Meeting.owner_id == m.from_user.id).order_by(Meeting.id.desc()).limit(30)).all()
+    if not rows:
+        await m.answer("Пока встреч нет.")
+        return
+    for x in rows:
+        with Session() as db:
+            contact = db.get(Contact, x.contact_id) if x.contact_id else None
+        await m.answer(f"Встреча #{x.id} · {contact.display_name if contact else 'Клиент'}\\nСтатус: {x.status}",
+            reply_markup=kb([[("Состоялась", f"meeting_done:{x.id}"), ("Отменена", f"meeting_cancel:{x.id}"), ("Не пришёл", f"meeting_missed:{x.id}")]]))
+
+
+@dp.message(F.text == "Помощь")
+async def keyboard_help(m: Message):
+    if not allowed(m.from_user.id):
+        return
+    set_pending_action(m.from_user.id, None)
+    await m.answer("Кнопки внизу открывают разделы. Для добавления переписки сначала создайте карточку или откройте существующую, затем пересылайте сообщения или отправляйте скриншоты. «Текущая карточка» показывает, куда будут сохранены новые материалы.", reply_markup=main_menu())
+
+
+@dp.message(F.text)
+async def keyboard_text_input(m: Message):
+    if not allowed(m.from_user.id) or (m.text or "").startswith("/"):
+        return
+    action = get_pending_action(m.from_user.id)
+    if action == "new_contact":
+        name = (m.text or "").strip()
+        if not name:
+            await m.answer("Введите непустое имя клиента.")
+            return
+        cid = create_contact(m.from_user.id, name)
+        set_active(m.from_user.id, cid)
+        set_pending_action(m.from_user.id, None)
+        await m.answer(f"Карточка «{name[:160]}» создана и выбрана активной. Теперь можно пересылать сюда сообщения и отправлять скриншоты.", reply_markup=main_menu())
+        await m.answer("Управление карточкой:", reply_markup=card_keyboard(cid))
+        return
+    if action == "new_folder":
+        name = (m.text or "").strip()
+        if not name:
+            await m.answer("Введите непустое название папки.")
+            return
+        with Session() as db:
+            exists = db.scalar(select(Folder).where(Folder.owner_id == m.from_user.id, Folder.name == name[:100]))
+            if exists:
+                await m.answer("Такая папка уже существует. Введите другое название.")
+                return
+            db.add(Folder(owner_id=m.from_user.id, name=name[:100]))
+            db.commit()
+        set_pending_action(m.from_user.id, None)
+        await m.answer(f"Папка «{name[:100]}» создана.", reply_markup=main_menu())
+        return
+
 
 @dp.message(F.photo)
 async def photo_message(m: Message):
@@ -325,14 +479,14 @@ async def chats(c: CallbackQuery):
     with Session() as db:
         rows = db.scalars(select(Contact).where(Contact.owner_id == c.from_user.id, Contact.status == "active").order_by(Contact.id.desc()).limit(30)).all()
     if not rows:
-        await c.message.answer("Карточек пока нет. Создайте первую: /new Имя клиента")
+        await c.message.answer("Карточек пока нет. Нажмите «Новая карточка» внизу.", reply_markup=main_menu())
         return
     for x in rows:
         with Session() as db:
             count = db.scalar(select(func.count(ChatMessage.id)).where(ChatMessage.contact_id == x.id)) or 0
             folder = db.get(Folder, x.folder_id) if x.folder_id else None
         await c.message.answer(f"#{x.id} · {x.display_name}\nПапка: {folder.name if folder else 'Без папки'} · Сообщений: {count}", reply_markup=card_keyboard(x.id))
-    await c.message.answer("Создать карточку: /new Имя клиента")
+    await c.message.answer("Создать карточку можно кнопкой «Новая карточка» внизу.", reply_markup=main_menu())
 
 @dp.callback_query(F.data == "folders")
 async def folders(c: CallbackQuery):
@@ -349,7 +503,7 @@ async def folders(c: CallbackQuery):
         with Session() as db:
             count = db.scalar(select(func.count(Contact.id)).where(Contact.owner_id == c.from_user.id, Contact.folder_id == folder.id, Contact.status == "active")) or 0
         await c.message.answer(f"📁 {folder.name} · {count} карточек", reply_markup=kb([[("Открыть папку", f"folder:{folder.id}")]]))
-    await c.message.answer("Новая папка: /folder Название")
+    await c.message.answer("Создать папку можно кнопкой «Новая папка» внизу.", reply_markup=main_menu())
 
 @dp.callback_query(F.data.startswith("folder:"))
 async def open_folder(c: CallbackQuery):
@@ -438,7 +592,7 @@ async def move_card(c: CallbackQuery):
     if rows:
         await c.message.answer("Выберите папку:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d)] for row in rows for t,d in row]))
     else:
-        await c.message.answer("Сначала создайте папку командой /folder Название")
+        await c.message.answer("Сначала создайте папку кнопкой «Новая папка» внизу.")
 
 @dp.callback_query(F.data.startswith("setfolder:"))
 async def set_folder(c: CallbackQuery):
