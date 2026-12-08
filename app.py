@@ -12,7 +12,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, Update, BotCommand
 from fastapi import FastAPI, Request, HTTPException
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import OpenAI, AuthenticationError
 from sqlalchemy import create_engine, String, Text, DateTime, ForeignKey, Integer, BigInteger, select, func, text as sql_text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
@@ -183,18 +183,28 @@ def get_contact_history(uid: int, cid: int, limit=50) -> str:
 
 def analyze_text(text: str) -> str:
     if not OPENAI_API_KEY:
-        return "ИИ не настроен: проверьте OPENAI_API_KEY в Render."
+        return "ИИ не настроен: добавьте OPENAI_API_KEY в Render."
     client = OpenAI(api_key=OPENAI_API_KEY)
     response = client.responses.create(
         model=MODEL,
-        instructions=("Ты — аналитик переписки. Будь уважительным, не выдумывай факты и не приписывай чувства. "
-                      "Не предлагай давление, манипуляции или обман. Отделяй факты от гипотез. "
-                      "Никогда не отправляй сообщения от имени пользователя."),
-        input=("Проанализируй историю и дай ответ по-русски: 1) краткая ситуация; 2) подтверждённые факты; "
-               "3) осторожные гипотезы; 4) лучший следующий шаг; 5) рекомендуемый текст ответа; "
-               "6) два альтернативных варианта; 7) вероятные варианты реакции и ответы на них; "
-               "8) чего избегать. Отдельно укажи, есть ли явное предложение встретиться именно в антикинотеатре. "
-               "Не считай простое упоминание заведения согласием на встречу.\n\nИстория:\n" + text)
+        instructions=("Ты — персональный аналитик переписки и редактор ответов. Отвечай по-русски, конкретно и без воды. "
+                      "Учитывай всю переданную историю, а не только последнее сообщение. Не выдумывай факты, "
+                      "не выдавай догадки за достоверные выводы и не приписывай собеседнику чувства. "
+                      "Не предлагай давление, манипуляции, обман или навязчивость. Никогда не отправляй сообщения "
+                      "от имени пользователя. Формулируй готовые ответы естественно, как реальное сообщение в чате."),
+        input=("Разбери переписку и выдай результат строго в понятной структуре:\\n"
+               "1. КОНТЕКСТ — кратко, что происходит и на каком этапе диалог.\\n"
+               "2. ПОСЛЕДНЕЕ СООБЩЕНИЕ — что собеседник буквально сообщает или спрашивает.\\n"
+               "3. СИГНАЛЫ И ИНТЕРЕС — какие выводы подтверждаются перепиской; отдельно помечай предположения и степень уверенности.\\n"
+               "4. ЧТО ДЕЛАТЬ ДАЛЬШЕ — конкретная тактика и почему она уместна сейчас.\\n"
+               "5. ЛУЧШИЙ ОТВЕТ — один готовый текст для отправки, без кавычек и пояснений внутри текста.\\n"
+               "6. АЛЬТЕРНАТИВЫ — ещё два готовых ответа с разной подачей, если это уместно.\\n"
+               "7. ЧТО МОЖЕТ БЫТЬ ДАЛЬШЕ — вероятные варианты реакции и краткие варианты ответов на них. Не выдавай прогноз за факт.\\n"
+               "8. ЧЕГО ИЗБЕГАТЬ — конкретные ошибки в текущей ситуации.\\n"
+               "9. ПРЕДЛОЖЕНИЕ ВСТРЕЧИ — укажи, есть ли явное предложение встретиться именно в антикинотеатре и согласился ли собеседник. "
+               "Простое упоминание заведения не считай приглашением или согласием.\\n\\n"
+               "Если контекста недостаточно, прямо укажи, чего не хватает, но всё равно предложи наиболее уместный ответ. "
+               "История переписки:\\n" + text)
     )
     return response.output_text or "Не удалось получить текстовый анализ."
 
@@ -235,8 +245,17 @@ async def receive_payload(m: Message, body: str, file_id=None, media_type=None):
         set_active(uid, None)
         await m.answer("Активная карточка не найдена. Выберите чат заново.")
         return
-    await m.answer(f"Добавлено в карточку #{cid}.")
+    await m.answer(f"Добавлено в карточку #{cid}. Анализирую переписку с учётом предыдущего контекста…")
     history = get_contact_history(uid, cid)
+    try:
+        result = await asyncio.to_thread(analyze_text, history)
+        await send_long(m, result)
+    except AuthenticationError:
+        await m.answer("OpenAI отклонил API-ключ (AuthenticationError). Замените OPENAI_API_KEY в Render на действующий секретный API-ключ с доступом к API. Не отправляйте ключ в Telegram или этот чат. После замены перезапустите сервис.")
+        return
+    except Exception as e:
+        await m.answer(f"Не удалось выполнить анализ: {type(e).__name__}. Сообщение сохранено в карточке; после исправления API можно запустить «Анализ ИИ».")
+        return
     try:
         invited = await asyncio.to_thread(detect_invite, history)
     except Exception:
@@ -247,8 +266,8 @@ async def receive_payload(m: Message, body: str, file_id=None, media_type=None):
             if contact and contact.meeting_offer_status == "none":
                 contact.meeting_offer_status = "pending"
                 db.commit()
-                await m.answer("Похоже, в переписке появилось предложение встречи в антикинотеатре. Чем закончился разговор?",
-                               reply_markup=kb([[("Клиент согласился", f"invite_yes:{cid}"),
+                await m.answer("В переписке обнаружено возможное предложение встречи в антикинотеатре. Подтвердите результат разговора:",
+                               reply_markup=kb([[( "Клиент согласился", f"invite_yes:{cid}"),
                                                  ("Клиент не согласился", f"invite_no:{cid}")]]))
 
 async def image_to_text(m: Message) -> str:
@@ -452,14 +471,19 @@ async def keyboard_text_input(m: Message):
 async def photo_message(m: Message):
     if not allowed(m.from_user.id):
         return
+    if not get_active(m.from_user.id):
+        await m.answer("Сначала создайте карточку или выберите существующую в разделе «Мои чаты», затем отправьте скриншот.")
+        return
     await m.answer("Распознаю текст скриншота…")
     try:
         extracted = await image_to_text(m)
-    except Exception as e:
-        await m.answer(f"Не удалось обработать изображение: {type(e).__name__}")
+    except AuthenticationError:
+        await m.answer("OpenAI отклонил API-ключ (AuthenticationError). Замените OPENAI_API_KEY в Render на действующий секретный API-ключ с доступом к API. Не отправляйте ключ в Telegram или этот чат.")
         return
-    await receive_payload(m, "[Текст со скриншота]\n" + extracted, m.photo[-1].file_id, "photo")
-
+    except Exception as e:
+        await m.answer(f"Не удалось обработать изображение: {type(e).__name__}. Проверьте API и попробуйте ещё раз.")
+        return
+    await receive_payload(m, "[Текст со скриншота]\\n" + extracted, m.photo[-1].file_id, "photo")
 @dp.message(F.forward_origin)
 async def forwarded(m: Message):
     if not allowed(m.from_user.id):
