@@ -785,6 +785,7 @@ async def help_cb(c: CallbackQuery):
         await c.message.answer("Создать карточку: /new Имя\nСоздать папку: /folder Название\nОткрыть карточку и добавлять туда пересланные сообщения/скриншоты. Анализ запускается кнопкой «Анализ ИИ». /menu — главное меню.")
 
 @api.get("/__staging_diagnostic")
+@api.post("/__staging_diagnostic")
 async def staging_diagnostic(token: str):
     expected = os.getenv("STAGING_DIAGNOSTIC_TOKEN", "")
     if not expected or not hmac.compare_digest(token, expected):
@@ -793,11 +794,11 @@ async def staging_diagnostic(token: str):
         with engine.connect() as conn:
             conn.execute(sql_text("SELECT 1"))
     except Exception as exc:
-        return {"database": "error", "database_error": type(exc).__name__}
+        raise HTTPException(status_code=503, detail={"database": "error", "database_error": type(exc).__name__})
     try:
         ai_generate([{"text": "Reply with exactly OK."}])
     except Exception as exc:
-        return {"database": "ok", "openrouter": "error", "openrouter_error": str(exc)[:300]}
+        raise HTTPException(status_code=503, detail={"database": "ok", "openrouter": "error", "openrouter_error": str(exc)[:300]})
     return {"database": "ok", "openrouter": "ok", "model": OPENROUTER_MODEL}
 
 @api.get("/health")
