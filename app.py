@@ -170,10 +170,12 @@ def save_to_contact(uid: int, cid: int, body: str, file_id=None, media_type=None
         c = db.scalar(select(Contact).where(Contact.id == cid, Contact.owner_id == uid))
         if c is None:
             return False
-        db.add(ChatMessage(owner_id=uid, contact_id=cid, body=body[:12000],
-                           telegram_file_id=file_id, media_type=media_type))
+        message = ChatMessage(owner_id=uid, contact_id=cid, body=body[:12000],
+                              telegram_file_id=file_id, media_type=media_type)
+        db.add(message)
         db.commit()
-        return True
+        db.refresh(message)
+        return message.id
 
 def get_contact_history(uid: int, cid: int, limit=50) -> str:
     with Session() as db:
@@ -218,45 +220,56 @@ def gemini_generate(parts: list[dict], system_instruction: str = "") -> str:
     except (KeyError, IndexError, TypeError):
         raise GeminiAPIError("Gemini API вернул пустой или неожиданный ответ.")
 
-def analyze_text(text: str) -> str:
+def analyze_text(text: str, extra_parts: Optional[list[dict]] = None) -> str:
     instructions = (
         "Ты — персональный аналитик переписки и редактор ответов. Отвечай по-русски, конкретно и без воды. "
         "Учитывай всю переданную историю, а не только последнее сообщение. Не выдумывай факты, "
         "не выдавай догадки за достоверные выводы и не приписывай собеседнику чувства. "
         "Не предлагай давление, манипуляции, обман или навязчивость. Никогда не отправляй сообщения "
-        "от имени пользователя. Формулируй готовые ответы естественно, как реальное сообщение в чате."
+        "от имени пользователя. Формулируй готовые ответы естественно, как реальное сообщение в чате. "
+        "В самом конце обязательно добавь отдельную служебную строку строго в формате "
+        "INVITE_DETECTED=YES или INVITE_DETECTED=NO. Она не является частью пользовательского ответа. "
+        "YES ставь только если в переписке есть конкретное предложение встретиться/посетить антикинотеатр "
+        "или явный ответ на такое предложение; простое упоминание заведения или общие разговоры о встречах не подходят."
     )
     prompt = (
-        "Разбери переписку и выдай результат строго в понятной структуре:\n"
-        "1. КОНТЕКСТ — кратко, что происходит и на каком этапе диалог.\n"
-        "2. ПОСЛЕДНЕЕ СООБЩЕНИЕ — что собеседник буквально сообщает или спрашивает.\n"
-        "3. СИГНАЛЫ И ИНТЕРЕС — какие выводы подтверждаются перепиской; отдельно помечай предположения и степень уверенности.\n"
-        "4. ЧТО ДЕЛАТЬ ДАЛЬШЕ — конкретная тактика и почему она уместна сейчас.\n"
-        "5. ЛУЧШИЙ ОТВЕТ — один готовый текст для отправки, без кавычек и пояснений внутри текста.\n"
-        "6. АЛЬТЕРНАТИВЫ — ещё два готовых ответа с разной подачей, если это уместно.\n"
-        "7. ЧТО МОЖЕТ БЫТЬ ДАЛЬШЕ — вероятные варианты реакции и краткие варианты ответов на них. Не выдавай прогноз за факт.\n"
-        "8. ЧЕГО ИЗБЕГАТЬ — конкретные ошибки в текущей ситуации.\n"
-        "9. ПРЕДЛОЖЕНИЕ ВСТРЕЧИ — укажи, есть ли явное предложение встретиться именно в антикинотеатре и согласился ли собеседник. "
-        "Простое упоминание заведения не считай приглашением или согласием.\n\n"
-        "Если контекста недостаточно, прямо укажи, чего не хватает, но всё равно предложи наиболее уместный ответ. "
-        "История переписки:\n" + text
+        "Разбери переписку и выдай результат строго в понятной структуре:\\n"
+        "1. КОНТЕКСТ — кратко, что происходит и на каком этапе диалог.\\n"
+        "2. ПОСЛЕДНЕЕ СООБЩЕНИЕ — что собеседник буквально сообщает или спрашивает.\\n"
+        "3. СИГНАЛЫ И ИНТЕРЕС — какие выводы подтверждаются перепиской; отдельно помечай предположения и степень уверенности.\\n"
+        "4. ЧТО ДЕЛАТЬ ДАЛЬШЕ — конкретная тактика и почему она уместна сейчас.\\n"
+        "5. ЛУЧШИЙ ОТВЕТ — один готовый текст для отправки, без кавычек и пояснений внутри текста.\\n"
+        "6. АЛЬТЕРНАТИВЫ — ещё два готовых ответа с разной подачей, если это уместно.\\n"
+        "7. ЧТО МОЖЕТ БЫТЬ ДАЛЬШЕ — вероятные варианты реакции и краткие варианты ответов на них. Не выдавай прогноз за факт.\\n"
+        "8. ЧЕГО ИЗБЕГАТЬ — конкретные ошибки в текущей ситуации.\\n"
+        "9. ПРЕДЛОЖЕНИЕ ВСТРЕЧИ — укажи, есть ли явное предложение встретиться именно в антикинотеатре и согласился ли собеседник.\\n"
+        "Если приложено изображение переписки, сначала добавь блок "
+        "РАСПОЗНАННЫЙ_ТЕКСТ: и точно перепиши читаемые сообщения, сохраняя порядок и авторов; "
+        "нечитаемые фрагменты обозначь [неразборчиво]. Затем выполни анализ по пунктам выше. "
+        "Не выдумывай отсутствующие сообщения.\\n"
+        "Если контекста недостаточно, прямо укажи, чего не хватает, но всё равно предложи наиболее уместный ответ.\\n"
+        "История переписки:\\n" + text
     )
-    return gemini_generate([{"text": prompt}], instructions)
+    parts = [{"text": prompt}]
+    if extra_parts:
+        parts.extend(extra_parts)
+    return gemini_generate(parts, instructions)
 
 
-def detect_invite(text: str) -> bool:
-    prompt = (
-        "Определи, содержит ли переписка конкретное предложение встретиться/посетить антикинотеатр "
-        "или явный ответ на такое предложение. Верни только JSON вида "
-        '{"invite":true} или {"invite":false}. Не считай общие рассуждения о встречах приглашением.\n\n'
-        + text[-10000:]
-    )
-    answer = gemini_generate([{"text": prompt}])
-    try:
-        cleaned = answer.strip().removeprefix("```json").removesuffix("```").strip()
-        return json.loads(cleaned).get("invite") is True
-    except Exception:
-        return False
+def split_analysis_result(raw: str) -> tuple[str, bool, str]:
+    invite = False
+    lines = raw.splitlines()
+    if lines and lines[-1].strip() in ("INVITE_DETECTED=YES", "INVITE_DETECTED=NO"):
+        invite = lines[-1].strip() == "INVITE_DETECTED=YES"
+        lines = lines[:-1]
+    display = "\\n".join(lines).strip()
+    recognized = ""
+    marker = "РАСПОЗНАННЫЙ_ТЕКСТ:"
+    if marker in display:
+        before, after = display.split(marker, 1)
+        recognized = after.strip()
+        display = before.strip() + ("\\n\\n" + recognized if recognized else "")
+    return display, invite, recognized
 
 async def send_long(message: Message, text: str):
     for i in range(0, len(text), 3900):
@@ -269,31 +282,39 @@ def card_keyboard(cid: int):
         [("К списку чатов", "chats")]
     ])
 
-async def receive_payload(m: Message, body: str, file_id=None, media_type=None):
+async def receive_payload(m: Message, body: str, file_id=None, media_type=None, image_part=None):
     uid = m.from_user.id
     cid = get_active(uid)
     if not cid:
         await m.answer("Сначала откройте карточку клиента в разделе «Мои чаты» или создайте её кнопкой «Новая карточка».")
         return
-    if not save_to_contact(uid, cid, body, file_id, media_type):
+    message_id = save_to_contact(uid, cid, body, file_id, media_type)
+    if not message_id:
         set_active(uid, None)
         await m.answer("Активная карточка не найдена. Выберите чат заново.")
         return
     await m.answer(f"Добавлено в карточку #{cid}. Анализирую переписку с учётом предыдущего контекста…")
     history = get_contact_history(uid, cid)
     try:
-        result = await asyncio.to_thread(analyze_text, history)
-        await send_long(m, result)
+        extra_parts = [image_part] if image_part else None
+        raw_result = await asyncio.to_thread(analyze_text, history, extra_parts)
+        result, invited, recognized = split_analysis_result(raw_result)
+        if recognized and image_part:
+            with Session() as db:
+                saved = db.scalar(select(ChatMessage).where(
+                    ChatMessage.id == message_id, ChatMessage.owner_id == uid,
+                    ChatMessage.contact_id == cid
+                ))
+                if saved:
+                    saved.body = ("[Текст со скриншота]\\n" + recognized)[:12000]
+                    db.commit()
+        await send_long(m, result or "Анализ завершён, но модель не вернула текстовый результат.")
     except GeminiAPIError:
-        await m.answer("Gemini API вернул ошибку. Проверьте GEMINI_API_KEY и ограничения бесплатного тарифа в Google AI Studio. Подробности: GeminiAPIError.")
+        await m.answer("Gemini API вернул ошибку. Проверьте GEMINI_API_KEY и ограничения бесплатного тарифа в Google AI Studio.")
         return
     except Exception as e:
         await m.answer(f"Не удалось выполнить анализ: {type(e).__name__}. Сообщение сохранено в карточке; после исправления API можно запустить «Анализ ИИ».")
         return
-    try:
-        invited = await asyncio.to_thread(detect_invite, history)
-    except Exception:
-        invited = False
     if invited:
         with Session() as db:
             contact = db.scalar(select(Contact).where(Contact.id == cid, Contact.owner_id == uid))
@@ -304,20 +325,13 @@ async def receive_payload(m: Message, body: str, file_id=None, media_type=None):
                                reply_markup=kb([[( "Клиент согласился", f"invite_yes:{cid}"),
                                                  ("Клиент не согласился", f"invite_no:{cid}")]]))
 
-async def image_to_text(m: Message) -> str:
+
+async def image_to_part(m: Message) -> dict:
     photo = m.photo[-1]
     file = await bot.get_file(photo.file_id)
     data = await bot.download_file(file.file_path)
     encoded = base64.b64encode(data.read()).decode("ascii")
-    prompt = (
-        "Распознай текст переписки на изображении. Сохрани порядок сообщений и раздели реплики, "
-        "если это возможно. Не додумывай нечитаемые слова; помечай их как [неразборчиво]. "
-        "Верни только распознанный текст."
-    )
-    return gemini_generate([
-        {"text": prompt},
-        {"inlineData": {"mimeType": "image/jpeg", "data": encoded}}
-    ])
+    return {"inlineData": {"mimeType": "image/jpeg", "data": encoded}}
 
 @dp.message(CommandStart())
 async def start(m: Message):
@@ -520,16 +534,19 @@ async def photo_message(m: Message):
     if not get_active(m.from_user.id):
         await m.answer("Сначала создайте карточку или выберите существующую в разделе «Мои чаты», затем отправьте скриншот.")
         return
-    await m.answer("Распознаю текст скриншота…")
+    await m.answer("Обрабатываю скриншот и анализирую переписку одним запросом…")
     try:
-        extracted = await image_to_text(m)
+        image_part = await image_to_part(m)
+        await receive_payload(
+            m, "[Скриншот переписки — распознавание выполняется вместе с анализом]",
+            m.photo[-1].file_id, "photo", image_part=image_part
+        )
     except GeminiAPIError:
         await m.answer("Gemini API вернул ошибку. Проверьте GEMINI_API_KEY и ограничения бесплатного тарифа в Google AI Studio.")
-        return
     except Exception as e:
         await m.answer(f"Не удалось обработать изображение: {type(e).__name__}. Проверьте API и попробуйте ещё раз.")
-        return
-    await receive_payload(m, "[Текст со скриншота]\\n" + extracted, m.photo[-1].file_id, "photo")
+
+
 @dp.message(F.forward_origin)
 async def forwarded(m: Message):
     if not allowed(m.from_user.id):
