@@ -244,8 +244,8 @@ def analyze_text(text: str, extra_parts: Optional[list[dict]] = None) -> str:
         "8. ЧЕГО ИЗБЕГАТЬ — конкретные ошибки в текущей ситуации.\\n"
         "9. ПРЕДЛОЖЕНИЕ ВСТРЕЧИ — укажи, есть ли явное предложение встретиться именно в антикинотеатре и согласился ли собеседник.\\n"
         "Если приложено изображение переписки, сначала добавь блок "
-        "РАСПОЗНАННЫЙ_ТЕКСТ: и точно перепиши читаемые сообщения, сохраняя порядок и авторов; "
-        "нечитаемые фрагменты обозначь [неразборчиво]. Затем выполни анализ по пунктам выше. "
+        "между маркерами OCR_BEGIN и OCR_END точно перепиши читаемые сообщения, сохраняя порядок и авторов; "
+        "нечитаемые фрагменты обозначь [неразборчиво]. После OCR_END выполни анализ по пунктам выше. "
         "Не выдумывай отсутствующие сообщения.\\n"
         "Если контекста недостаточно, прямо укажи, чего не хватает, но всё равно предложи наиболее уместный ответ.\\n"
         "История переписки:\\n" + text
@@ -264,11 +264,11 @@ def split_analysis_result(raw: str) -> tuple[str, bool, str]:
         lines = lines[:-1]
     display = "\\n".join(lines).strip()
     recognized = ""
-    marker = "РАСПОЗНАННЫЙ_ТЕКСТ:"
-    if marker in display:
-        before, after = display.split(marker, 1)
-        recognized = after.strip()
-        display = before.strip() + ("\\n\\n" + recognized if recognized else "")
+    if "OCR_BEGIN" in display and "OCR_END" in display:
+        before, tail = display.split("OCR_BEGIN", 1)
+        recognized, after = tail.split("OCR_END", 1)
+        recognized = recognized.strip()
+        display = (before.strip() + "\\n\\n" + after.strip()).strip()
     return display, invite, recognized
 
 async def send_long(message: Message, text: str):
@@ -630,7 +630,8 @@ async def analyze_card(c: CallbackQuery):
         await c.message.answer("В этой карточке пока нет сообщений.")
         return
     try:
-        result = await asyncio.to_thread(analyze_text, source)
+        raw_result = await asyncio.to_thread(analyze_text, source)
+        result, _, _ = split_analysis_result(raw_result)
         await send_long(c.message, result)
     except GeminiAPIError:
         await c.message.answer("Gemini API вернул ошибку. Проверьте GEMINI_API_KEY и ограничения бесплатного тарифа в Google AI Studio.")
