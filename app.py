@@ -20,8 +20,8 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship,
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./antik_assistant.db")
 ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or 0)
 DISABLE_TELEGRAM_WEBHOOK = os.getenv("DISABLE_TELEGRAM_WEBHOOK", "false").lower() in ("1", "true", "yes")
@@ -186,20 +186,32 @@ def get_contact_history(uid: int, cid: int, limit=50) -> str:
         ).order_by(ChatMessage.created_at.desc()).limit(limit)).all()
     return "\n".join(x.body for x in reversed(rows))
 
-class GeminiAPIError(Exception):
+class AIProviderError(Exception):
     pass
 
-def gemini_generate(parts: list[dict], system_instruction: str = "") -> str:
-    if not GEMINI_API_KEY:
-        raise GeminiAPIError("Не задан GEMINI_API_KEY в Render.")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    payload = {"contents": [{"role": "user", "parts": parts}]}
+def ai_generate(parts: list[dict], system_instruction: str = "") -> str:
+    if not OPENROUTER_API_KEY:
+        raise AIProviderError("Не задан OPENROUTER_API_KEY в Railway Variables.")
+    content = []
+    for part in parts:
+        if "text" in part:
+            content.append({"type": "text", "text": part["text"]})
+        elif "image_url" in part:
+            content.append(part)
+    messages = []
     if system_instruction:
-        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+        messages.append({"role": "system", "content": system_instruction})
+    messages.append({"role": "user", "content": content})
+    payload = {"model": OPENROUTER_MODEL, "messages": messages, "temperature": 0.3}
     request = URLRequest(
-        url,
+        "https://openrouter.ai/api/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "HTTP-Referer": "https://antik-ai-assistant",
+            "X-Title": "Antik AI Assistant",
+        },
         method="POST",
     )
     try:
@@ -207,28 +219,23 @@ def gemini_generate(parts: list[dict], system_instruction: str = "") -> str:
             result = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         try:
-            error_body = json.loads(exc.read().decode("utf-8")).get("error", {})
-            detail = error_body.get("message", str(exc))
-            status = error_body.get("status", "")
+            error_body = json.loads(exc.read().decode("utf-8"))
+            detail = error_body.get("error", {}).get("message", str(exc))
         except Exception:
             detail = str(exc)
-            status = ""
-        status_text = f" ({status})" if status else ""
-        raise GeminiAPIError(f"Gemini API HTTP {exc.code}{status_text}: {detail}") from exc
+        raise AIProviderError(f"OpenRouter API HTTP {exc.code}: {detail}") from exc
     except (URLError, TimeoutError) as exc:
-        raise GeminiAPIError(f"Не удалось подключиться к Gemini API: {exc}") from exc
+        raise AIProviderError(f"Не удалось подключиться к OpenRouter API: {exc}") from exc
     try:
-        return "".join(
-            part.get("text", "")
-            for part in result["candidates"][0]["content"]["parts"]
-            if "text" in part
-        ).strip()
-    except (KeyError, IndexError, TypeError):
-        feedback = result.get("promptFeedback", {}) if isinstance(result, dict) else {}
-        block_reason = feedback.get("blockReason", "")
-        if block_reason:
-            raise GeminiAPIError(f"Gemini заблокировал запрос: {block_reason}.")
-        raise GeminiAPIError("Gemini API вернул пустой или неожиданный ответ.")
+        answer = result["choices"][0]["message"]["content"]
+        if isinstance(answer, list):
+            answer = "".join(x.get("text", "") for x in answer if isinstance(x, dict))
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("empty response")
+        return answer.strip()
+    except (KeyError, IndexError, TypeError, ValueError):
+        detail = result.get("error", {}).get("message", "") if isinstance(result, dict) else ""
+        raise AIProviderError(f"OpenRouter вернул пустой или неожиданный ответ. {detail}".strip())
 
 def analyze_text(text: str, extra_parts: Optional[list[dict]] = None) -> str:
     instructions = (
@@ -264,7 +271,7 @@ def analyze_text(text: str, extra_parts: Optional[list[dict]] = None) -> str:
     parts = [{"text": prompt}]
     if extra_parts:
         parts.extend(extra_parts)
-    return gemini_generate(parts, instructions)
+    return ai_generate(parts, instructions)
 
 
 def split_analysis_result(raw: str) -> tuple[str, bool, str]:
@@ -320,9 +327,9 @@ async def receive_payload(m: Message, body: str, file_id=None, media_type=None, 
                     saved.body = ("[Текст со скриншота]\n" + recognized)[:12000]
                     db.commit()
         await send_long(m, result or "Анализ завершён, но модель не вернула текстовый результат.")
-    except GeminiAPIError as exc:
-        logging.exception("Gemini API request failed")
-        await m.answer(f"Ошибка Gemini API: {exc}")
+    except AIProviderError as exc:
+        logging.exception("OpenRouter API request failed")
+        await m.answer(f"Ошибка OpenRouter API: {exc}")
         return
     except Exception as e:
         await m.answer(f"Не удалось выполнить анализ: {type(e).__name__}. Сообщение сохранено в карточке; после исправления API можно запустить «Анализ ИИ».")
@@ -343,7 +350,7 @@ async def image_to_part(m: Message) -> dict:
     file = await bot.get_file(photo.file_id)
     data = await bot.download_file(file.file_path)
     encoded = base64.b64encode(data.read()).decode("ascii")
-    return {"inlineData": {"mimeType": "image/jpeg", "data": encoded}}
+    return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}
 
 @dp.message(CommandStart())
 async def start(m: Message):
