@@ -793,9 +793,9 @@ async def configure_webhook():
     if DISABLE_TELEGRAM_WEBHOOK:
         logging.info("Telegram webhook disabled by configuration; health-only staging mode.")
         return
-    base_url = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+    base_url = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
     if not base_url:
-        raise RuntimeError("RENDER_EXTERNAL_URL is missing")
+        raise RuntimeError("PUBLIC_BASE_URL is missing")
     await bot.set_my_commands([
         BotCommand(command="start", description="Запустить бота и открыть клавиатуру"),
         BotCommand(command="menu", description="Показать главное меню"),
