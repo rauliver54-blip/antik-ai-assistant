@@ -2,7 +2,9 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import html
 import json
+import re
 import logging
 import os
 from datetime import datetime, timezone
@@ -294,9 +296,67 @@ def split_analysis_result(raw: str) -> tuple[str, bool, str]:
         display = (before.strip() + "\n\n" + after.strip()).strip()
     return display, invite, recognized
 
+def format_analysis_html(raw: str) -> list[str]:
+    """Render analysis sections as native Telegram blockquotes."""
+    labels = {
+        "КОНТЕКСТ", "ПОСЛЕДНЕЕ СООБЩЕНИЕ", "СИГНАЛЫ И ИНТЕРЕС",
+        "ЧТО ДЕЛАТЬ ДАЛЬШЕ", "ЛУЧШИЙ ОТВЕТ", "АЛЬТЕРНАТИВЫ",
+        "ЧТО МОЖЕТ БЫТЬ ДАЛЬШЕ", "ЧЕГО ИЗБЕГАТЬ", "ПРЕДЛОЖЕНИЕ ВСТРЕЧИ",
+        "ГЛАВНЫЙ РЕЗУЛЬТАТ", "ЧТО МЫ ОБНАРУЖИЛИ", "НА ЧТО ОБРАТИТЬ ВНИМАНИЕ",
+        "РЕКОМЕНДАЦИЯ AI",
+    }
+    sections = []
+    current_title = None
+    current_lines = []
+    for line in raw.splitlines():
+        match = re.match(r"^\\s*(?:\\d+[.)]\\s*)?([А-ЯЁA-Z][А-ЯЁA-Z0-9 _/-]{2,})\\s*[—:-]\\s*(.*)$", line.strip(), re.I)
+        title = match.group(1).strip().upper() if match else None
+        if title in labels:
+            if current_title or any(x.strip() for x in current_lines):
+                sections.append((current_title, current_lines))
+            current_title = title
+            current_lines = [match.group(2)] if match.group(2).strip() else []
+        else:
+            current_lines.append(line)
+    if current_title or any(x.strip() for x in current_lines):
+        sections.append((current_title, current_lines))
+
+    chunks = ["<b>✦ ANTIK AI</b>\\n<b>Ваш анализ готов</b>"]
+    for title, lines in sections:
+        body = "\\n".join(lines).strip()
+        if not title and not body:
+            continue
+        heading = f"◆ <b>{html.escape(title or 'АНАЛИЗ')}</b>"
+        if body:
+            # Quote each paragraph separately to preserve readable spacing.
+            paragraphs = [p.strip() for p in re.split(r"\\n\\s*\\n", body) if p.strip()]
+            quote = "\\n".join(
+                "<blockquote>" + html.escape(p).replace("\\n", "\\n") + "</blockquote>"
+                for p in paragraphs
+            )
+            chunks.append(heading + "\\n" + quote)
+        else:
+            chunks.append(heading)
+    chunks.append("<i>ANTIK AI · Интеллектуальный анализ</i>")
+
+    # Telegram limits one message to 4096 characters; keep complete HTML blocks together.
+    result = []
+    current = ""
+    for block in chunks:
+        candidate = (current + "\\n\\n" + block).strip()
+        if len(candidate) > 3900 and current:
+            result.append(current)
+            current = block
+        else:
+            current = candidate
+    if current:
+        result.append(current)
+    return result
+
+
 async def send_long(message: Message, text: str):
-    for i in range(0, len(text), 3900):
-        await message.answer(text[i:i+3900])
+    for chunk in format_analysis_html(text):
+        await message.answer(chunk, parse_mode="HTML")
 
 def card_keyboard(cid: int):
     return kb([
