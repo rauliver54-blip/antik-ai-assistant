@@ -44,7 +44,6 @@ def main() -> None:
         source_meta.reflect(bind=source, schema="public")
         target_meta.reflect(bind=target, schema="public")
 
-        missing_source = [name for name in TABLES_IN_FK_ORDER if name not in source_meta.tables.get(f"public.{name}", {})]
         # SQLAlchemy stores reflected schema-qualified tables under "public.<name>".
         missing_source = [name for name in TABLES_IN_FK_ORDER if f"public.{name}" not in source_meta.tables]
         missing_target = [name for name in TABLES_IN_FK_ORDER if f"public.{name}" not in target_meta.tables]
