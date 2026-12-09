@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Optional
@@ -205,10 +206,14 @@ def gemini_generate(parts: list[dict], system_instruction: str = "") -> str:
             result = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         try:
-            detail = json.loads(exc.read().decode("utf-8")).get("error", {}).get("message", str(exc))
+            error_body = json.loads(exc.read().decode("utf-8")).get("error", {})
+            detail = error_body.get("message", str(exc))
+            status = error_body.get("status", "")
         except Exception:
             detail = str(exc)
-        raise GeminiAPIError(f"Gemini API HTTP {exc.code}: {detail}") from exc
+            status = ""
+        status_text = f" ({status})" if status else ""
+        raise GeminiAPIError(f"Gemini API HTTP {exc.code}{status_text}: {detail}") from exc
     except (URLError, TimeoutError) as exc:
         raise GeminiAPIError(f"Не удалось подключиться к Gemini API: {exc}") from exc
     try:
@@ -218,6 +223,10 @@ def gemini_generate(parts: list[dict], system_instruction: str = "") -> str:
             if "text" in part
         ).strip()
     except (KeyError, IndexError, TypeError):
+        feedback = result.get("promptFeedback", {}) if isinstance(result, dict) else {}
+        block_reason = feedback.get("blockReason", "")
+        if block_reason:
+            raise GeminiAPIError(f"Gemini заблокировал запрос: {block_reason}.")
         raise GeminiAPIError("Gemini API вернул пустой или неожиданный ответ.")
 
 def analyze_text(text: str, extra_parts: Optional[list[dict]] = None) -> str:
@@ -310,8 +319,9 @@ async def receive_payload(m: Message, body: str, file_id=None, media_type=None, 
                     saved.body = ("[Текст со скриншота]\n" + recognized)[:12000]
                     db.commit()
         await send_long(m, result or "Анализ завершён, но модель не вернула текстовый результат.")
-    except GeminiAPIError:
-        await m.answer("Gemini API вернул ошибку. Проверьте GEMINI_API_KEY и ограничения бесплатного тарифа в Google AI Studio.")
+    except GeminiAPIError as exc:
+        logging.exception("Gemini API request failed")
+        await m.answer(f"Ошибка Gemini API: {exc}")
         return
     except Exception as e:
         await m.answer(f"Не удалось выполнить анализ: {type(e).__name__}. Сообщение сохранено в карточке; после исправления API можно запустить «Анализ ИИ».")
@@ -542,8 +552,9 @@ async def photo_message(m: Message):
             m, "[Скриншот переписки — распознавание выполняется вместе с анализом]",
             m.photo[-1].file_id, "photo", image_part=image_part
         )
-    except GeminiAPIError:
-        await m.answer("Gemini API вернул ошибку. Проверьте GEMINI_API_KEY и ограничения бесплатного тарифа в Google AI Studio.")
+    except GeminiAPIError as exc:
+        logging.exception("Gemini API image request failed")
+        await m.answer(f"Ошибка Gemini API: {exc}")
     except Exception as e:
         await m.answer(f"Не удалось обработать изображение: {type(e).__name__}. Проверьте API и попробуйте ещё раз.")
 
@@ -634,8 +645,9 @@ async def analyze_card(c: CallbackQuery):
         raw_result = await asyncio.to_thread(analyze_text, source)
         result, _, _ = split_analysis_result(raw_result)
         await send_long(c.message, result)
-    except GeminiAPIError:
-        await c.message.answer("Gemini API вернул ошибку. Проверьте GEMINI_API_KEY и ограничения бесплатного тарифа в Google AI Studio.")
+    except GeminiAPIError as exc:
+        logging.exception("Gemini API callback request failed")
+        await c.message.answer(f"Ошибка Gemini API: {exc}")
     except Exception as e:
         await c.message.answer(f"Ошибка анализа: {type(e).__name__}")
 
