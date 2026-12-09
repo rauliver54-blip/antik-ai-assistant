@@ -24,8 +24,9 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./antik_assistant.db")
 ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or 0)
-if not BOT_TOKEN or ADMIN_ID <= 0:
-    raise RuntimeError("BOT_TOKEN and ADMIN_TELEGRAM_ID are required")
+DISABLE_TELEGRAM_WEBHOOK = os.getenv("DISABLE_TELEGRAM_WEBHOOK", "false").lower() in ("1", "true", "yes")
+if not DISABLE_TELEGRAM_WEBHOOK and (not BOT_TOKEN or ADMIN_ID <= 0):
+    raise RuntimeError("BOT_TOKEN and ADMIN_TELEGRAM_ID are required unless DISABLE_TELEGRAM_WEBHOOK=true")
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
 elif DATABASE_URL.startswith("postgresql://") and "+psycopg" not in DATABASE_URL:
@@ -96,7 +97,7 @@ if engine.dialect.name == "postgresql":
         conn.execute(sql_text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_type VARCHAR(32) NULL"))
         conn.execute(sql_text("ALTER TABLE user_states ADD COLUMN IF NOT EXISTS pending_action VARCHAR(32) NULL"))
 
-bot = Bot(BOT_TOKEN)
+bot = Bot(BOT_TOKEN) if BOT_TOKEN else None
 dp = Dispatcher()
 api = FastAPI(title="Antik AI Assistant")
 WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()
@@ -782,6 +783,9 @@ async def health():
 
 @api.on_event("startup")
 async def configure_webhook():
+    if DISABLE_TELEGRAM_WEBHOOK:
+        logging.info("Telegram webhook disabled by configuration; health-only staging mode.")
+        return
     base_url = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
     if not base_url:
         raise RuntimeError("RENDER_EXTERNAL_URL is missing")
@@ -795,10 +799,13 @@ async def configure_webhook():
 
 @api.on_event("shutdown")
 async def shutdown_bot():
-    await bot.session.close()
+    if bot is not None:
+        await bot.session.close()
 
 @api.post("/telegram/{secret}")
 async def telegram_webhook(secret: str, request: Request):
+    if DISABLE_TELEGRAM_WEBHOOK or bot is None:
+        raise HTTPException(status_code=503, detail="Telegram webhook is disabled on this staging instance")
     if not hmac.compare_digest(secret, WEBHOOK_SECRET):
         raise HTTPException(status_code=403, detail="Forbidden")
     payload = await request.json()
