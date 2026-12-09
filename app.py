@@ -297,7 +297,7 @@ def split_analysis_result(raw: str) -> tuple[str, bool, str]:
     return display, invite, recognized
 
 def format_analysis_html(raw: str) -> list[str]:
-    """Normalize AI output and render each numbered section as its own Telegram blockquote."""
+    """Render each numbered analysis section as a separate native Telegram quote."""
     labels = {
         "КОНТЕКСТ", "ПОСЛЕДНЕЕ СООБЩЕНИЕ", "СИГНАЛЫ И ИНТЕРЕС",
         "ЧТО ДЕЛАТЬ ДАЛЬШЕ", "ЛУЧШИЙ ОТВЕТ", "АЛЬТЕРНАТИВЫ",
@@ -306,15 +306,15 @@ def format_analysis_html(raw: str) -> list[str]:
         "РЕКОМЕНДАЦИЯ AI",
     }
 
-    # Some model responses contain literal backslash-n sequences instead of line breaks.
     text = (raw or "").replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n")
     text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
     sections = []
     current_title = None
     current_lines = []
+    # Accept both "1. TITLE" on its own line and "1. TITLE — body".
     header_re = re.compile(
-        r"^\s*(?:\d{1,2}[.)]\s*)?([А-ЯЁA-Z][А-ЯЁA-Z0-9 _/-]{2,}?)\s*[—:-]\s*(.*)$",
+        r"^\s*(?:\d{1,2}[.)]\s*)?([А-ЯЁA-Z][А-ЯЁA-Z0-9 _/-]*?)\s*(?:[—:-]\s*(.*))?$",
         re.IGNORECASE,
     )
 
@@ -325,15 +325,17 @@ def format_analysis_html(raw: str) -> list[str]:
             if current_title or any(item.strip() for item in current_lines):
                 sections.append((current_title, current_lines))
             current_title = title
-            current_lines = [match.group(2).strip()] if match.group(2).strip() else []
+            body_start = match.group(2) if match.group(2) is not None else ""
+            current_lines = [body_start.strip()] if body_start.strip() else []
         else:
             current_lines.append(line)
 
     if current_title or any(item.strip() for item in current_lines):
         sections.append((current_title, current_lines))
 
-    # If the model changes its headings, retain readable paragraphs rather than losing content.
-    if not any(title for title, _ in sections):
+    # Preserve unexpected model output, but never wrap all recognized numbered sections
+    # inside a generic ANALYSIS quote.
+    if not any(title in labels for title, _ in sections):
         sections = [(None, text.split("\n"))]
 
     chunks = ["<b>✦ ANTIK AI</b>\n<b>Ваш анализ готов</b>"]
@@ -344,14 +346,12 @@ def format_analysis_html(raw: str) -> list[str]:
         heading = f"◆ <b>{html.escape(title or 'АНАЛИЗ')}</b>"
         if body:
             paragraphs = [part.strip() for part in re.split(r"\n\s*\n", body) if part.strip()]
-            # One quote per section; Telegram renders real line breaks inside blockquotes.
             quote_body = "\n".join(html.escape(part) for part in paragraphs)
             chunks.append(heading + "\n<blockquote>" + quote_body + "</blockquote>")
         else:
             chunks.append(heading)
 
     chunks.append("<i>ANTIK AI · Интеллектуальный анализ</i>")
-
     result = []
     current = ""
     for block in chunks:
