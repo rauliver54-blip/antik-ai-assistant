@@ -85,6 +85,11 @@ class UserState(Base):
     active_contact_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     pending_action: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
 
+class ProcessedUpdate(Base):
+    __tablename__ = "processed_updates"
+    update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
 Base.metadata.create_all(engine)
 if engine.dialect.name == "postgresql":
     with engine.begin() as conn:
@@ -809,6 +814,14 @@ async def shutdown_bot():
     if bot is not None:
         await bot.session.close()
 
+background_updates: set[asyncio.Task] = set()
+
+async def process_telegram_update(update: Update):
+    try:
+        await dp.feed_update(bot, update)
+    except Exception:
+        logging.exception("Telegram update processing failed; update_id=%s", update.update_id)
+
 @api.post("/telegram/{secret}")
 async def telegram_webhook(secret: str, request: Request):
     if DISABLE_TELEGRAM_WEBHOOK or bot is None:
@@ -817,5 +830,21 @@ async def telegram_webhook(secret: str, request: Request):
         raise HTTPException(status_code=403, detail="Forbidden")
     payload = await request.json()
     update = Update.model_validate(payload, context={"bot":bot})
-    await dp.feed_update(bot, update)
-    return {"ok":True}
+
+    # Telegram retries webhook updates when processing takes too long. Claim each
+    # update_id in the database before acknowledging it, so retries never trigger
+    # a second AI request or a second reply.
+    with Session() as db:
+        claimed = db.execute(
+            sql_text("INSERT INTO processed_updates (update_id, created_at) VALUES (:update_id, :created_at) ON CONFLICT (update_id) DO NOTHING"),
+            {"update_id": update.update_id, "created_at": datetime.now(timezone.utc)},
+        )
+        db.commit()
+        if claimed.rowcount == 0:
+            logging.info("Ignoring duplicate Telegram update_id=%s", update.update_id)
+            return {"ok": True, "duplicate": True}
+
+    task = asyncio.create_task(process_telegram_update(update))
+    background_updates.add(task)
+    task.add_done_callback(background_updates.discard)
+    return {"ok": True}
