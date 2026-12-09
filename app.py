@@ -297,7 +297,7 @@ def split_analysis_result(raw: str) -> tuple[str, bool, str]:
     return display, invite, recognized
 
 def format_analysis_html(raw: str) -> list[str]:
-    """Render analysis sections as native Telegram blockquotes."""
+    """Normalize AI output and render each numbered section as its own Telegram blockquote."""
     labels = {
         "КОНТЕКСТ", "ПОСЛЕДНЕЕ СООБЩЕНИЕ", "СИГНАЛЫ И ИНТЕРЕС",
         "ЧТО ДЕЛАТЬ ДАЛЬШЕ", "ЛУЧШИЙ ОТВЕТ", "АЛЬТЕРНАТИВЫ",
@@ -305,45 +305,57 @@ def format_analysis_html(raw: str) -> list[str]:
         "ГЛАВНЫЙ РЕЗУЛЬТАТ", "ЧТО МЫ ОБНАРУЖИЛИ", "НА ЧТО ОБРАТИТЬ ВНИМАНИЕ",
         "РЕКОМЕНДАЦИЯ AI",
     }
+
+    # Some model responses contain literal backslash-n sequences instead of line breaks.
+    text = (raw or "").replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n")
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
     sections = []
     current_title = None
     current_lines = []
-    for line in raw.splitlines():
-        match = re.match(r"^\\s*(?:\\d+[.)]\\s*)?([А-ЯЁA-Z][А-ЯЁA-Z0-9 _/-]{2,})\\s*[—:-]\\s*(.*)$", line.strip(), re.I)
+    header_re = re.compile(
+        r"^\s*(?:\d{1,2}[.)]\s*)?([А-ЯЁA-Z][А-ЯЁA-Z0-9 _/-]{2,}?)\s*[—:-]\s*(.*)$",
+        re.IGNORECASE,
+    )
+
+    for line in text.split("\n"):
+        match = header_re.match(line.strip())
         title = match.group(1).strip().upper() if match else None
         if title in labels:
-            if current_title or any(x.strip() for x in current_lines):
+            if current_title or any(item.strip() for item in current_lines):
                 sections.append((current_title, current_lines))
             current_title = title
-            current_lines = [match.group(2)] if match.group(2).strip() else []
+            current_lines = [match.group(2).strip()] if match.group(2).strip() else []
         else:
             current_lines.append(line)
-    if current_title or any(x.strip() for x in current_lines):
+
+    if current_title or any(item.strip() for item in current_lines):
         sections.append((current_title, current_lines))
 
-    chunks = ["<b>✦ ANTIK AI</b>\\n<b>Ваш анализ готов</b>"]
+    # If the model changes its headings, retain readable paragraphs rather than losing content.
+    if not any(title for title, _ in sections):
+        sections = [(None, text.split("\n"))]
+
+    chunks = ["<b>✦ ANTIK AI</b>\n<b>Ваш анализ готов</b>"]
     for title, lines in sections:
-        body = "\\n".join(lines).strip()
+        body = "\n".join(lines).strip()
         if not title and not body:
             continue
         heading = f"◆ <b>{html.escape(title or 'АНАЛИЗ')}</b>"
         if body:
-            # Quote each paragraph separately to preserve readable spacing.
-            paragraphs = [p.strip() for p in re.split(r"\\n\\s*\\n", body) if p.strip()]
-            quote = "\\n".join(
-                "<blockquote>" + html.escape(p).replace("\\n", "\\n") + "</blockquote>"
-                for p in paragraphs
-            )
-            chunks.append(heading + "\\n" + quote)
+            paragraphs = [part.strip() for part in re.split(r"\n\s*\n", body) if part.strip()]
+            # One quote per section; Telegram renders real line breaks inside blockquotes.
+            quote_body = "\n".join(html.escape(part) for part in paragraphs)
+            chunks.append(heading + "\n<blockquote>" + quote_body + "</blockquote>")
         else:
             chunks.append(heading)
+
     chunks.append("<i>ANTIK AI · Интеллектуальный анализ</i>")
 
-    # Telegram limits one message to 4096 characters; keep complete HTML blocks together.
     result = []
     current = ""
     for block in chunks:
-        candidate = (current + "\\n\\n" + block).strip()
+        candidate = (current + "\n\n" + block).strip() if current else block
         if len(candidate) > 3900 and current:
             result.append(current)
             current = block
